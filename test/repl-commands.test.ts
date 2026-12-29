@@ -6,7 +6,6 @@ import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } fr
 import * as wollok from 'wollok-ts'
 import { Options, replFn } from '../src/commands/repl.js'
 import * as gameModule from '../src/game.js'
-import { ENTER } from '../src/utils.js'
 import { expectCalledWithSubstrings, spyCalledWithSubstring } from './assertions.js'
 import { fakeIO } from './mocks.js'
 
@@ -61,9 +60,9 @@ describe('REPL command', () => {
   })
 
   it('should process values & quit successfully', async () => {
-    repl.write('const a = 1' + ENTER)
-    repl.write('const b = a + 5' + ENTER)
-    repl.write('b' + ENTER)
+    repl.emit('line', 'const a = 1')
+    repl.emit('line', 'const b = a + 5')
+    repl.emit('line', 'b')
     expect(spyCalledWithSubstring(consoleLogSpy, '6')).toBe(true)
     expect(promptSpy).toBeCalledTimes(4)
     repl.emit('line', ':q')
@@ -72,9 +71,40 @@ describe('REPL command', () => {
 
   it('should init game server', async () => {
     expect(initializeGameClientSpy).not.toHaveBeenCalled()
-    repl.write('game.start()' + ENTER)
+    repl.emit('line', 'game.start()')
     expect(spyCalledWithSubstring(consoleLogSpy, 'true')).toBe(true)
     expect(initializeGameClientSpy).toHaveBeenCalled()
+  })
+
+  it('waits for the previous game server to close before replaying game.start()', async () => {
+    initializeGameClientSpy.mockReturnValueOnce(io)
+    repl.emit('line', 'game.start()')
+    let releasePort!: () => void
+    const closing = new Promise<void>(resolve => { releasePort = resolve })
+    const close = vi.spyOn(io, 'close').mockReturnValueOnce(closing)
+
+    repl.emit('line', ':rr')
+    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce(), { timeout: 5000 })
+    expect(initializeGameClientSpy).toHaveBeenCalledOnce()
+    releasePort()
+    await vi.waitFor(() => expect(initializeGameClientSpy).toHaveBeenCalledTimes(2))
+  })
+
+  it('closes the game on reload without starting it again', async () => {
+    initializeGameClientSpy.mockReturnValueOnce(io)
+    repl.emit('line', 'game.start()')
+    const close = vi.spyOn(io, 'close')
+    repl.emit('line', ':r')
+    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce(), { timeout: 5000 })
+    expect(initializeGameClientSpy).toHaveBeenCalledOnce()
+  })
+
+  it('releases the game server when the REPL closes', () => {
+    initializeGameClientSpy.mockReturnValueOnce(io)
+    repl.emit('line', 'game.start()')
+    const close = vi.spyOn(io, 'close')
+    repl.close()
+    expect(close).toHaveBeenCalledOnce()
   })
 
   it('should quit successfully if project has validation errors but skip validation config is passed', async () => {
@@ -99,7 +129,7 @@ describe('REPL command', () => {
 
     it('after a query', () => {
       expect(promptSpy).toBeCalledTimes(1)
-      repl.write('1 + 2' + ENTER)
+      repl.emit('line', '1 + 2')
       expect(promptSpy).toBeCalledTimes(2)
     })
 
@@ -123,7 +153,7 @@ describe('REPL command', () => {
     })
 
     it('after restart and reload', async () => {
-      repl.write('1 + 2' + ENTER)
+      repl.emit('line', '1 + 2')
       promptSpy.mockReset()
       repl.emit('line', ':rr')
       await vi.waitFor(() => expect(promptSpy).toBeCalledTimes(2))
