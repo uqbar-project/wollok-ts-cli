@@ -7,7 +7,7 @@ import { Entity, Environment, Evaluation, Execution, Interpreter, NativeFunction
 import { eventsFor, initializeGameClient } from '../game.js'
 import { logger as fileLogger } from '../logger.js'
 import { TimeMeasurer } from '../time-measurer.js'
-import { ENTER, Project, buildEnvironmentCommand, buildNativesForGame, dynamicDiagramAvailable, failureDescription, getAllAssets, getAssetsFolder, getFQN, handleError, initializeDynamicDiagram, nextPort, replIcon, sanitizeStackTrace, successDescription, valueDescription } from '../utils.js'
+import { Project, buildEnvironmentCommand, buildNativesForGame, dynamicDiagramAvailable, failureDescription, getAllAssets, getAssetsFolder, getFQN, handleError, initializeDynamicDiagram, nextPort, replIcon, sanitizeStackTrace, successDescription, valueDescription } from '../utils.js'
 
 const { bold } = chalk
 
@@ -29,17 +29,18 @@ export default async function (autoImportPath: string | undefined, options: Opti
   replFn(autoImportPath, options)
 }
 
-const history: string[] = []
-
 export async function replFn(autoImportPath: string | undefined, options: Options): Promise<Interface> {
   const { project, assets, host, port } = options
   logger.info(`${replIcon}  Initializing Wollok REPL ${autoImportPath ? `for file ${valueDescription(autoImportPath)} ` : ''}on ${valueDescription(options.project)}`)
 
+  const history: string[] = []
+  let gameServer: ReturnType<typeof initializeGameClient> | undefined
+
   const serveGame: NativeFunction = function* (): Execution<RuntimeValue> {
     const path = getAssetsFolder(new Project(project), assets)
-    const ioGame = initializeGameClient(project, path, host, nextPort(port))
+    gameServer = initializeGameClient(project, path, host, nextPort(port))
     const assetFiles = getAllAssets(project, path)
-    eventsFor(ioGame, interpreter, dynamicDiagramClient, assetFiles)
+    eventsFor(gameServer, interpreter, dynamicDiagramClient, assetFiles)
     return yield* this.reify(true)
   }
 
@@ -71,14 +72,18 @@ export async function replFn(autoImportPath: string | undefined, options: Option
     }
   }
 
-  const onReloadInterpreter = (newInterpreter: Interpreter, rerun: boolean) => {
+  const onReloadInterpreter = async (newInterpreter: Interpreter, rerun: boolean) => {
+    // A replayed game.start() needs the same port as the previous interpreter.
+    await gameServer?.close()
+    gameServer = undefined
     interpreter = newInterpreter
     const previousCommands = [...history]
     history.length = 0
     if (rerun) {
       previousCommands.forEach(command => {
         repl.prompt()
-        repl.write(command + ENTER)
+        repl.write(command)
+        repl.write(null, { name: 'return' })
       })
     } else {
       repl.prompt()
@@ -88,7 +93,10 @@ export async function replFn(autoImportPath: string | undefined, options: Option
   const commandHandler = defineCommands(autoImportPath, options, onReloadClient, onReloadInterpreter, serveGame)
 
   repl
-    .on('close', () => console.log(''))
+    .on('close', () => {
+      void gameServer?.close()
+      console.log('')
+    })
     .on('line', line => {
       line = line.trim()
 
@@ -151,12 +159,12 @@ export async function initializeInterpreter(autoImportPath: string | undefined, 
 // ══════════════════════════════════════════════════════════════════════════════════════════════════════════════════
 // SUB-COMMANDS
 // ══════════════════════════════════════════════════════════════════════════════════════════════════════════════════
-function defineCommands(autoImportPath: string | undefined, options: Options, reloadClient: (activateDiagram: boolean, interpreter?: Interpreter) => Promise<void>, setInterpreter: (interpreter: Interpreter, rerun: boolean) => void, serveGame: NativeFunction): Command {
+function defineCommands(autoImportPath: string | undefined, options: Options, reloadClient: (activateDiagram: boolean, interpreter?: Interpreter) => Promise<void>, setInterpreter: (interpreter: Interpreter, rerun: boolean) => Promise<void>, serveGame: NativeFunction): Command {
   const reload = (rerun = false) => async () => {
     const interpreter = await initializeInterpreter(autoImportPath, options, serveGame)
     logger.info(successDescription('Environment reloaded'))
     reloadClient(!options.skipDiagram, interpreter)
-    setInterpreter(interpreter, rerun)
+    await setInterpreter(interpreter, rerun)
   }
 
   const commandHandler = new Command('Write a Wollok sentence or command to evaluate')
